@@ -1,7 +1,7 @@
 # FLASHLIGHT
 
 **Simple, fast Windows tool to help catch what just flashed on your desktop.**  
-Built to try learn more Rust, mistakes inevetable.
+Built to learn more Rust; mistakes inevitable.
 
 ---
 
@@ -38,6 +38,7 @@ flashlight.exe
 
 - Windows 10 or 11
 - Admin rights to read Security Event Logs
+- "Audit Process Creation" enabled for event-log results (otherwise it falls back to Prefetch); command lines also need "Include command line in process creation events"
 - Prefetch must be enabled (default on most systems)
 
 ---
