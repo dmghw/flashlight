@@ -1,5 +1,4 @@
 use chrono::{DateTime, Local};
-use serde::Serialize;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
@@ -11,12 +10,16 @@ use windows::Win32::System::EventLog::{OpenEventLogW, ReadEventLogW, EVENTLOGREC
 
 const EVENTLOG_SEQUENTIAL_READ: u32 = 0x0001;
 const EVENTLOG_BACKWARDS_READ: u32 = 0x0008;
+// Security log "A new process has been created" event. Its insertion strings are:
+// [4] NewProcessId, [5] NewProcessName, [7] creator (parent) ProcessId, [8] CommandLine
+const EVENT_PROCESS_CREATED: u32 = 4688;
+const WINDOW_SECS: u64 = 60;
+const MAX_EVENTS: usize = 10;
 
 const RED: &str = "\x1b[31m";
 const YELLOW: &str = "\x1b[33m";
 const RESET: &str = "\x1b[0m";
 
-#[derive(Serialize)]
 struct FlashEvent {
     timestamp: String,
     image_path: String,
@@ -68,7 +71,9 @@ fn scan_event_log() -> windows::core::Result<bool> {
 
     unsafe {
         let now = SystemTime::now();
-        while ReadEventLogW(
+        // Labelled so the time-window and event-count limits stop the whole scan,
+        // not just the current buffer of records.
+        'scan: while ReadEventLogW(
             h,
             windows::Win32::System::EventLog::READ_EVENT_LOG_READ_FLAGS(
                 EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ,
@@ -89,9 +94,18 @@ fn scan_event_log() -> windows::core::Result<bool> {
                     SystemTime::UNIX_EPOCH + Duration::from_secs(record.TimeGenerated as u64);
                 let dt: DateTime<Local> = timestamp.into();
 
-                if now.duration_since(timestamp).unwrap_or(Duration::MAX) > Duration::from_secs(60)
+                // Reading backwards, so the first record older than the window ends the scan.
+                if now.duration_since(timestamp).unwrap_or(Duration::MAX)
+                    > Duration::from_secs(WINDOW_SECS)
                 {
-                    break;
+                    break 'scan;
+                }
+
+                // Only process-creation events have the field layout parsed below.
+                // (The classic API keeps qualifier bits in the high word of EventID.)
+                if record.EventID & 0xFFFF != EVENT_PROCESS_CREATED {
+                    offset += record.Length as usize;
+                    continue;
                 }
 
                 let mut current =
@@ -114,12 +128,16 @@ fn scan_event_log() -> windows::core::Result<bool> {
                     .cloned()
                     .filter(|s| s.contains("\\") && s.to_lowercase().ends_with(".exe"))
                     .unwrap_or("Unknown".to_string());
+                // CommandLine is index 8 and is empty unless command-line auditing is enabled.
                 let command_line = string_vec
-                    .get(7)
+                    .get(8)
                     .cloned()
-                    .filter(|s| !s.starts_with("%%") && s.len() > 2)
+                    .filter(|s| !s.is_empty() && !s.starts_with("%%"))
                     .or(Some("[n/a]".to_string()));
-                let parent_pid = string_vec.get(8).and_then(|s| s.parse().ok());
+                // Creator ProcessId is index 7, logged as hex, e.g. "0xe74".
+                let parent_pid = string_vec
+                    .get(7)
+                    .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok());
                 let user = if string_vec.len() > 2 {
                     Some(format!("{}\\{}", string_vec[2], string_vec[1]))
                 } else {
@@ -140,15 +158,15 @@ fn scan_event_log() -> windows::core::Result<bool> {
 
                 offset += record.Length as usize;
 
-                if events.len() >= 10 {
-                    break;
+                if events.len() >= MAX_EVENTS {
+                    break 'scan;
                 }
             }
         }
     }
 
     if !events.is_empty() {
-        println!("Recent Execution Events (Last 60s):\n");
+        println!("Recent Execution Events (Last {}s):\n", WINDOW_SECS);
         for evt in events.iter().rev() {
             let color = classify_color(&evt.image_path);
             println!("────────────────────────────────────────────────────────────");
@@ -179,7 +197,7 @@ fn scan_prefetch_fallback() {
             if let Ok(meta) = entry.metadata() {
                 if let Ok(modified) = meta.modified() {
                     if now.duration_since(modified).unwrap_or(Duration::MAX)
-                        < Duration::from_secs(60)
+                        < Duration::from_secs(WINDOW_SECS)
                     {
                         let filename = entry.file_name().to_string_lossy().to_string();
                         if filename.ends_with(".pf") {
